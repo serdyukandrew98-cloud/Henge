@@ -74,7 +74,9 @@ jobs:
       # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
       - name: Fetch Husk's third-party sources
         working-directory: Husk
-        run: bash scripts/fetch_sources.sh
+        run: |
+          sed -i '' 's|https://ftp.gnu.org/gnu/|https://ftpmirror.gnu.org/|g' scripts/sources.sh
+          bash scripts/fetch_sources.sh
 
       # Henge only needs these three sysroot pieces: libffi (a glib dep),
       # glib (whose meson subprojects also produce libpcre2-8 and libintl),
