@@ -59,7 +59,11 @@ jobs:
       - name: Install build tools
         run: |
           set -euxo pipefail
-          brew install xcodegen meson ninja pkg-config
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install xcodegen
+          python3 -m venv "$RUNNER_TEMP/henge-tools"
+          "$RUNNER_TEMP/henge-tools/bin/python" -m pip install meson
+          echo "$RUNNER_TEMP/henge-tools/bin" >> "$GITHUB_PATH"
           # Runner images ship rustup; add the iOS target if it's missing.
           rustup target add aarch64-apple-ios || {
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
