@@ -1,0 +1,168 @@
+# Ventura low-memory GPU diagnostic: keep synchronous completion, isolate 420f video IOSurface textures.
+name: Build Henge Ventura GPU Video Fallback
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-ventura-gpu-video-fallback.yml']
+
+permissions:
+  contents: read
+
+env:
+  HUSK: ${{ github.workspace }}/Husk
+  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
+  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
+  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
+  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+
+jobs:
+  build:
+    # Xcode 27 image (arm64, GA since Oct 2026). Plain `xcode-27` is a standard
+    # runner, so it's free on public repos; `xcode-27-xlarge` is a paid larger
+    # runner. Table: https://github.com/actions/runner-images#available-images
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out known Ventura-compatible Henge revision
+        uses: actions/checkout@v4
+        with:
+          ref: 3ff5cfe64e580fb31ec62b20755a1c0e5e5da73d
+          path: Henge
+
+      - name: Enable the 512 MB JIT code cache on the old engine
+        working-directory: Henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ios/Henge/JIT/JITBootstrap.swift")
+          before = "    /// 1 GB, or 1.5 GB (Settings > Performance > Code cache; without a choice there, 1.5 GB where the memory limit\n    /// has room for it: about 6 GB on 12 GB iPhones). A bigger cache fills and empties less often (macOS 27 filled\n    /// 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of its size). Fixed for\n    /// the launch: the region is claimed once.\n    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536 : 1024\n    static let jitBytes: Int = ((UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB) == 1536 ? 1536 << 20 : 1024 << 20"
+          after = "    /// 512 MB, 1 GB or 1.5 GB (Settings > Performance > Code cache; without a choice there, by the memory limit: 1.5 GB\n    /// with about 6 GB, as on 12 GB iPhones; 512 MB under 3.5 GB, as on 6 GB devices without the increased memory limit,\n    /// where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). A bigger cache fills and empties less\n    /// often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of\n    /// its size). Fixed for the launch: the region is claimed once.\n    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536\n        : Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512\n    static let jitBytes: Int = {\n        switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {\n        case 1536: return 1536 << 20\n        case 512: return 512 << 20\n        default: return 1024 << 20\n        }\n    }()"
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          p = Path("ios/Henge/SettingsView.swift")
+          before = "                        Text(\"1 GB\").tag(1024)\n                        Text(\"1.5 GB\").tag(1536)\n                    }\n                    Text(\"A bigger code cache empties less often and takes more memory; Henge picks 1.5 GB where there is room for it. Applies the next time Henge opens. If JIT stops turning on, choose 1 GB.\")"
+          after = "                        Text(\"512 MB\").tag(512)\n                        Text(\"1 GB\").tag(1024)\n                        Text(\"1.5 GB\").tag(1536)\n                    }\n                    Text(\"A bigger code cache empties less often and takes more memory (about 1.75 times its size); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens. If JIT stops turning on, or a Mac closes Henge during setup, choose a smaller one.\")"
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          PY
+          git diff --stat
+
+      - name: Diagnose Metal GPU command buffer faults with synchronous completion
+        working-directory: Henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("devices/pvg_metal.m")
+          before = '    if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;'
+          after = '    if (sync < 0) { sync = 1; fprintf(stderr, "hengevm: pvg-metal: synchronous GPU diagnostic enabled\\n"); }'
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Isolate 420f video IOSurface GPU faults
+        working-directory: Henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("devices/pvg_metal.m")
+          before = "    if (surface->iosurface) {\n        o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];"
+          after = "    /* Diagnostic: keep the two-plane video views off the IOSurface-backed GPU path.\n       Other formats and the normal desktop compositor remain unchanged.\n       This deliberately drops the 420f pixels, but retains each view's format and dimensions. */\n    if (surface->iosurface && surface->fourcc == 0x34323066u) {\n        t.storageMode = MTLStorageModePrivate;\n        o->object = [device newTextureWithDescriptor:t];\n        static unsigned video_fallback_count;\n        if (video_fallback_count++ < 12)\n            fprintf(stderr, \"hengevm: pvg-metal: 420f private texture fallback, mapping %llu plane %u (%s)\\n\",\n                    (unsigned long long)h.mapping, (unsigned)plane, o->object ? \"created\" : \"failed\");\n    } else if (surface->iosurface) {\n        o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];"
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}: 420f video textures use the existing private-texture fallback path")
+          PY
+          git diff --check
+          git diff --stat
+
+      # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
+      # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
+      # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
+      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      - name: Check out Husk
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: a1c8039673101202e96566110d407ff9408cd3a1
+          path: Husk
+
+      - name: Cache Husk's sources and prebuilt iOS pieces
+        uses: actions/cache@v4
+        with:
+          path: |
+            Husk/third_party/build
+            Husk/build
+          key: husk-ventura-lowmem-a1c8039-${{ runner.arch }}-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
+
+      - name: Install build tools
+        run: |
+          set -euxo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install xcodegen
+          python3 -m venv "$RUNNER_TEMP/henge-tools"
+          "$RUNNER_TEMP/henge-tools/bin/python" -m pip install meson
+          echo "$RUNNER_TEMP/henge-tools/bin" >> "$GITHUB_PATH"
+          # Runner images ship rustup; add the iOS target if it's missing.
+          rustup target add aarch64-apple-ios || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            rustup target add aarch64-apple-ios
+          }
+
+      # build_ios.sh builds from third_party/build/<name>; the sources are
+      # fetched by fetch_sources.sh, which Husk's own ci_build.sh runs first.
+      - name: Fetch Husk's third-party sources
+        working-directory: Husk
+        run: |
+          sed -i '' 's|https://ftp.gnu.org/gnu/|https://ftpmirror.gnu.org/|g' scripts/sources.sh
+          bash scripts/fetch_sources.sh
+
+      # Henge only needs these three sysroot pieces: libffi (a glib dep),
+      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
+      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
+      # stages entirely: that's the Android emulator, minutes instead of an
+      # hour-plus.
+      - name: Build the iOS libraries Henge needs
+        working-directory: Husk
+        run: bash scripts/build_ios.sh libffi glib libslirp
+
+      - name: Build Husk's on-device pairing library
+        working-directory: Husk
+        run: bash scripts/build_rppairing_ios.sh
+
+      - name: Copy prebuilt deps into Henge
+        working-directory: Henge
+        run: zsh ios/scripts/fetch_deps.sh
+
+      - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
+        working-directory: Henge
+        run: zsh tools/build_ios_restore.sh
+
+      - name: Build the engine
+        working-directory: Henge
+        run: make ios-lib
+
+      - name: Package Henge.ipa
+        working-directory: Henge
+        run: zsh ios/scripts/package_ipa.sh
+
+      - name: Upload Henge.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-Ventura-GPU-Video-Fallback-ipa-${{ github.run_id }}
+          path: /Users/runner/Desktop/Henge.ipa
+          if-no-files-found: error
+
