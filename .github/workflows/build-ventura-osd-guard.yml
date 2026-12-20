@@ -1,0 +1,865 @@
+# Ventura low-memory build, with synchronous GPU completion for diagnosis.
+name: Build Henge Ventura OSD Guard
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-ventura-osd-guard.yml']
+
+permissions:
+  contents: read
+
+env:
+  HUSK: ${{ github.workspace }}/Husk
+  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
+  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
+  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
+  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+
+jobs:
+  build:
+    # Xcode 27 image (arm64, GA since Oct 2026). Plain `xcode-27` is a standard
+    # runner, so it's free on public repos; `xcode-27-xlarge` is a paid larger
+    # runner. Table: https://github.com/actions/runner-images#available-images
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out known Ventura-compatible Henge revision
+        uses: actions/checkout@v4
+        with:
+          ref: 3ff5cfe64e580fb31ec62b20755a1c0e5e5da73d
+          path: Henge
+
+      - name: Enable the 512 MB JIT code cache on the old engine
+        working-directory: Henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ios/Henge/JIT/JITBootstrap.swift")
+          before = "    /// 1 GB, or 1.5 GB (Settings > Performance > Code cache; without a choice there, 1.5 GB where the memory limit\n    /// has room for it: about 6 GB on 12 GB iPhones). A bigger cache fills and empties less often (macOS 27 filled\n    /// 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of its size). Fixed for\n    /// the launch: the region is claimed once.\n    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536 : 1024\n    static let jitBytes: Int = ((UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB) == 1536 ? 1536 << 20 : 1024 << 20"
+          after = "    /// 512 MB, 1 GB or 1.5 GB (Settings > Performance > Code cache; without a choice there, by the memory limit: 1.5 GB\n    /// with about 6 GB, as on 12 GB iPhones; 512 MB under 3.5 GB, as on 6 GB devices without the increased memory limit,\n    /// where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). A bigger cache fills and empties less\n    /// often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of\n    /// its size). Fixed for the launch: the region is claimed once.\n    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536\n        : Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512\n    static let jitBytes: Int = {\n        switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {\n        case 1536: return 1536 << 20\n        case 512: return 512 << 20\n        default: return 1024 << 20\n        }\n    }()"
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          p = Path("ios/Henge/SettingsView.swift")
+          before = "                        Text(\"1 GB\").tag(1024)\n                        Text(\"1.5 GB\").tag(1536)\n                    }\n                    Text(\"A bigger code cache empties less often and takes more memory; Henge picks 1.5 GB where there is room for it. Applies the next time Henge opens. If JIT stops turning on, choose 1 GB.\")"
+          after = "                        Text(\"512 MB\").tag(512)\n                        Text(\"1 GB\").tag(1024)\n                        Text(\"1.5 GB\").tag(1536)\n                    }\n                    Text(\"A bigger code cache empties less often and takes more memory (about 1.75 times its size); Henge picks one by its memory limit: 1.5 GB where there is plenty, 512 MB where there is little. Applies the next time Henge opens. If JIT stops turning on, or a Mac closes Henge during setup, choose a smaller one.\")"
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          PY
+          git diff --stat
+
+      # Adapted from Leviidev/Henge PR #213 (clyecao), based on #207 (Elvis-Luo).
+      # Keep the known GPU Sync baseline. Change only surface addressing, add logging + tests.
+      - name: Apply and test the two-level PVG surface page list fix
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/surface.patch" <<'SURFACE_PATCH'
+          --- a/devices/pvg_metal.m
+          +++ b/devices/pvg_metal.m
+          @@ -16,6 +16,8 @@
+           #import <IOSurface/IOSurfaceRef.h>
+           #include <string.h>
+           #include <sys/utsname.h>
+          +#include <stdlib.h>
+          +#include "pvg_surface.h"
+           
+           /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
+           static int cursor_scale(void) {
+          @@ -908,6 +910,10 @@
+              {mapping id, tag, size, ref, description}. Its descriptor: page list at +0
+              (physical >> 12, bit 0 present, one per 16 KB), first-page offset +0x60,
+              allocation +0x18, bytes per row +0x30. */
+          +static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
+          +    return hv_pvg_lite_phys(opaque, pa, length);
+          +}
+          +
+           /* A guest surface (IOSurface) from its description: its pages in one host buffer (or a real IOSurface for planes). */
+           - (HvObject *)newSurface:(uint64_t)mapping {
+               NSNumber *key = @(mapping);
+          @@ -934,6 +940,10 @@
+                   memcpy(&a32, desc + 0x10, 4), memcpy(&r32, desc + 0x1c, 4);
+                   alloc = a32, row = r32, first = 0;
+               }
+          +    if (!alloc || alloc > UINT64_MAX - first - 0x3fff) {
+          +        [self complain:[NSString stringWithFormat:@"surface %llu: invalid allocation %llu", mapping, alloc]];
+          +        return nil;
+          +    }
+               surface = [HvObject new];
+               if (compact) memcpy(surface->described, desc, sizeof surface->described);
+               surface->length = (alloc + first + 0x3fff) & ~0x3fffull;
+          @@ -949,19 +959,36 @@
+               surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
+               uint64_t n = surface->length >> 14;
+               vm_address_t base = 0;
+          -    const uint32_t *pages = (list & 1) ? hv_pvg_lite_phys(lite, (uint64_t)(list & ~1u) << 12, n * 4) : NULL;
+          +    uint32_t *pages = hv_pvg_surface_pages(lite, surface_phys, list, n);
+               if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+          +        free(pages);
+                   [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
+                   return nil;
+               }
+               surface->mapped = (uint8_t *)base;
+          +    uint64_t mapped = 0;
+               for (uint64_t i = 0; i < n; i++) {
+                   if (!(pages[i] & 1)) continue;
+                   uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
+                   if (!src) continue;
+                   vm_address_t to = base + (i << 14);
+                   vm_prot_t cur, max;
+          -        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+          +        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+          +        if (kr != KERN_SUCCESS) {
+          +            free(pages);
+          +            [self complain:[NSString stringWithFormat:@"surface %llu: page %llu remap failed (%d)", mapping, i, kr]];
+          +            return nil;
+          +        }
+          +        mapped++;
+          +    }
+          +    if (n > 4096) {
+          +        fprintf(stderr, "hengevm: pvg-metal: PVG64 surface %llu compact=%d mapped=%llu/%llu\n",
+          +                mapping, (int)compact, mapped, n);
+          +        if (!mapped) {
+          +            free(pages);
+          +            [self complain:[NSString stringWithFormat:@"PVG64 surface %llu has no readable pages", mapping]];
+          +            return nil;
+          +        }
+               }
+               surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
+                                                      deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
+          @@ -1005,6 +1032,7 @@
+                       sync_iosurface(surface);
+                   }
+               }
+          +    free(pages);
+               fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
+                   return surface;
+           }
+          --- /dev/null
+          +++ b/devices/pvg_surface.h
+          @@ -0,0 +1,13 @@
+          +#ifndef HENGEVM_PVG_SURFACE_H
+          +#define HENGEVM_PVG_SURFACE_H
+          +
+          +#include <stdint.h>
+          +
+          +/* Return guest physical bytes, or NULL when the entire range is not readable. */
+          +typedef const void *(*HvPvgSurfaceRead)(void *opaque, uint64_t pa, uint64_t length);
+          +
+          +/* One entry per 16 KB of surface memory. Caller frees the result; missing list
+          +   pages leave zero entries. NULL means an absent root or an unsupported size. */
+          +uint32_t *hv_pvg_surface_pages(void *opaque, HvPvgSurfaceRead read, uint32_t list, uint64_t count);
+          +
+          +#endif
+          --- /dev/null
+          +++ b/devices/pvg_surface.c
+          @@ -0,0 +1,35 @@
+          +#include "pvg_surface.h"
+          +
+          +#include <stdlib.h>
+          +#include <string.h>
+          +
+          +/* A 16 KB list holds 4096 page entries (64 MiB of pixels). Larger surfaces use
+          +   a directory of list pages. Reading that directory as a flat list maps the
+          +   tables themselves and unrelated memory as pixels, allowing GPU writes to
+          +   overwrite guest code. See upstream Henge #207 / #187. */
+          +uint32_t *hv_pvg_surface_pages(void *opaque, HvPvgSurfaceRead read, uint32_t list, uint64_t count) {
+          +    const uint64_t per = 4096;
+          +    if (!read || !(list & 1) || !count || count > per * per) return NULL;
+          +    uint32_t *out = calloc((size_t)count, sizeof *out);
+          +    if (!out) return NULL;
+          +    uint64_t at = (uint64_t)(list & ~1u) << 12;
+          +    if (count <= per) {
+          +        const void *p = read(opaque, at, count * sizeof *out);
+          +        if (!p) { free(out); return NULL; }
+          +        memcpy(out, p, (size_t)count * sizeof *out);
+          +        return out;
+          +    }
+          +    uint64_t lists = (count + per - 1) / per;
+          +    const uint8_t *dir = read(opaque, at, lists * sizeof *out);
+          +    if (!dir) { free(out); return NULL; }
+          +    for (uint64_t k = 0; k < lists; k++) {
+          +        uint32_t entry;
+          +        memcpy(&entry, dir + k * sizeof entry, sizeof entry);
+          +        if ((entry & 3) != 3) continue; /* both present and list-page flags */
+          +        uint64_t n = count - k * per;
+          +        if (n > per) n = per;
+          +        const void *p = read(opaque, (uint64_t)(entry & ~3u) << 12, n * sizeof *out);
+          +        if (p) memcpy(out + k * per, p, (size_t)n * sizeof *out);
+          +    }
+          +    return out;
+          +}
+          --- /dev/null
+          +++ b/tests/test_pvg_surface.c
+          @@ -0,0 +1,112 @@
+          +#include "pvg_surface.h"
+          +
+          +#include <stdio.h>
+          +#include <stdlib.h>
+          +#include <string.h>
+          +
+          +static int checks, failures;
+          +static struct {
+          +    uint8_t bytes[0x20000];
+          +    uint64_t limit, largest_read;
+          +    unsigned reads;
+          +} memory;
+          +
+          +static void check(const char *what, int ok) {
+          +    checks++;
+          +    if (!ok) { fprintf(stderr, "FAIL: %s\n", what); failures++; }
+          +}
+          +
+          +static const void *read_phys(void *opaque, uint64_t pa, uint64_t length) {
+          +    (void)opaque;
+          +    memory.reads++;
+          +    if (length > memory.largest_read) memory.largest_read = length;
+          +    if (pa > memory.limit || length > memory.limit - pa) return NULL;
+          +    return memory.bytes + pa;
+          +}
+          +
+          +static void put(uint64_t pa, uint32_t value) { memcpy(memory.bytes + pa, &value, 4); }
+          +static uint32_t pixel_page(uint64_t i) { return (uint32_t)(0x100000 + i * 4) | 1; }
+          +static void reset(void) {
+          +    memset(&memory, 0, sizeof memory);
+          +    memory.limit = sizeof memory.bytes;
+          +}
+          +
+          +static void test_flat(void) {
+          +    const uint64_t sizes[] = {1, 4095, 4096};
+          +    reset();
+          +    for (uint64_t i = 0; i < 4096; i++) put(0x4000 + i * 4, pixel_page(i));
+          +    put(0x4000 + 17 * 4, 0); /* absent pixel pages must stay absent */
+          +    for (unsigned k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+          +        uint64_t n = sizes[k];
+          +        uint32_t *pages = hv_pvg_surface_pages(NULL, read_phys, 5, n);
+          +        check("flat list through exactly 64 MiB", pages && !memcmp(pages, memory.bytes + 0x4000, (size_t)n * 4));
+          +        free(pages);
+          +    }
+          +}
+          +
+          +static void directory(void) {
+          +    reset();
+          +    /* Noncontiguous leaf lists; the directory's neighbouring page is poison.
+          +       The old flat reader used these table/poison words as pixel addresses. */
+          +    const uint64_t leaf[] = {0xc000, 0x14000, 0x1c000};
+          +    memset(memory.bytes + 0x8000, 0xff, 0x4000);
+          +    for (unsigned k = 0; k < 3; k++) {
+          +        put(0x4000 + k * 4, (uint32_t)(leaf[k] >> 12) | 3);
+          +        for (uint64_t i = 0; i < 4096; i++) put(leaf[k] + i * 4, pixel_page(k * 4096 + i));
+          +    }
+          +}
+          +
+          +static void test_directory(void) {
+          +    /* Ventura BGRA, rounded to 16 KiB pages: 98253, 98371 and 122880 KiB. */
+          +    const uint64_t sizes[] = {4097, 5184, 5853, 6141, 6149, 7680, 8192, 8193, 9216};
+          +    for (unsigned k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+          +        directory();
+          +        uint64_t n = sizes[k];
+          +        if (n == 9216) memory.limit = 0x1c000 + 1024 * 4; /* partial final leaf */
+          +        uint32_t *pages = hv_pvg_surface_pages(NULL, read_phys, 5, n);
+          +        int match = pages != NULL;
+          +        for (uint64_t i = 0; pages && i < n; i++) if (pages[i] != pixel_page(i)) match = 0;
+          +        check("large surface maps pixels, never directory or adjacent memory", match);
+          +        check("no read exceeds a single table page", memory.largest_read <= 0x4000);
+          +        free(pages);
+          +    }
+          +}
+          +
+          +static void test_missing(void) {
+          +    for (unsigned flag = 0; flag < 4; flag++) {
+          +        directory();
+          +        put(0x4004, 0x14 | flag);
+          +        uint32_t *pages = hv_pvg_surface_pages(NULL, read_phys, 5, 9216);
+          +        int match = pages != NULL;
+          +        for (unsigned i = 0; pages && i < 9216; i++) {
+          +            uint32_t want = i >= 4096 && i < 8192 && flag != 3 ? 0 : pixel_page(i);
+          +            if (pages[i] != want) match = 0;
+          +        }
+          +        check("directory entries require both flags; neighbouring lists survive", match);
+          +        free(pages);
+          +    }
+          +    directory();
+          +    put(0x4004, 0x1003); /* well-formed pointer outside guest RAM */
+          +    uint32_t *pages = hv_pvg_surface_pages(NULL, read_phys, 5, 9216);
+          +    int match = pages != NULL;
+          +    for (unsigned i = 0; pages && i < 9216; i++)
+          +        if (pages[i] != (i >= 4096 && i < 8192 ? 0 : pixel_page(i))) match = 0;
+          +    check("unreadable leaf is absent, never interpreted as pixels", match);
+          +    free(pages);
+          +    check("unreadable root", hv_pvg_surface_pages(NULL, read_phys, 0x1001, 9216) == NULL);
+          +    check("unreadable flat list", hv_pvg_surface_pages(NULL, read_phys, 0x1001, 4096) == NULL);
+          +    unsigned reads = memory.reads;
+          +    check("absent root", hv_pvg_surface_pages(NULL, read_phys, 4, 9216) == NULL);
+          +    check("zero pages", hv_pvg_surface_pages(NULL, read_phys, 5, 0) == NULL);
+          +    check("more than two levels rejected", hv_pvg_surface_pages(NULL, read_phys, 5, 4096ull * 4096 + 1) == NULL);
+          +    check("overflow-sized request rejected", hv_pvg_surface_pages(NULL, read_phys, 5, UINT64_MAX) == NULL);
+          +    check("invalid requests never read guest memory", reads == memory.reads);
+          +}
+          +
+          +int main(void) {
+          +    test_flat();
+          +    test_directory();
+          +    test_missing();
+          +    printf("PVG surface pages: %d checks, %d failures\n", checks, failures);
+          +    return failures != 0;
+          +}
+          SURFACE_PATCH
+          git apply --check "$RUNNER_TEMP/surface.patch"
+          git apply "$RUNNER_TEMP/surface.patch"
+          git diff --check
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Idevices tests/test_pvg_surface.c devices/pvg_surface.c -o "$RUNNER_TEMP/henge-surface-test"
+          "$RUNNER_TEMP/henge-surface-test"
+          grep -F 'PVG64' devices/pvg_metal.m
+
+      - name: Diagnose Metal GPU command buffer faults with synchronous completion
+        working-directory: Henge
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("devices/pvg_metal.m")
+          before = '    if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;'
+          after = '    if (sync < 0) { sync = 1; fprintf(stderr, "hengevm: pvg-metal: synchronous GPU diagnostic enabled\\n"); }'
+          source = p.read_text(encoding="utf-8")
+          if source.count(before) != 1:
+              raise SystemExit(f"Unexpected source in {p}; stopping instead of patching blindly")
+          p.write_text(source.replace(before, after, 1), encoding="utf-8")
+          print(f"Patched {p}")
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Capture Metal faulting encoders and recent command metadata
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/trace.patch" <<'TRACE_PATCH'
+          --- a/devices/pvg_metal.m
+          +++ b/devices/pvg_metal.m
+          @@ -532,7 +532,7 @@
+                                   (unsigned long)c.writeMask);
+                       }
+                   }
+          -        if (state && tag == 0xe && getenv("HV_PVG_TRACE_FILE")) {
+          +        if (state && tag == 0xe) { /* SurfaceTrace: name only, no raw trace */
+                       MTLRenderPipelineDescriptor *rp = descriptor;
+                       objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
+                   }
+          @@ -1251,10 +1251,16 @@
+               for (uint32_t i = 0; i < count; i++) {
+                   HvObject *o = objs[@(a[2 + i])];
+                   if (!o || !o->guest_backed || !o->host_valid) continue;
+          -        if (!cb) cb = [queue commandBuffer];
+          +        if (!cb) {
+          +            MTLCommandBufferDescriptor *syncDesc = [MTLCommandBufferDescriptor new];
+          +            syncDesc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+          +            cb = [queue commandBufferWithDescriptor:syncDesc];
+          +            cb.label = [NSString stringWithFormat:@"Henge sync task %u refs %u", task, count];
+          +        }
+                   [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
+                   o->guest_stale = NO;
+               }
+          +    blit.label = @"Henge synchronize to guest";
+               [blit endEncoding];
+               if (cb) {
+                   [self commit:cb channel:0 stamp:0 complete:NO];
+          @@ -1398,6 +1404,12 @@
+                   fprintf(stderr, "trace: pass c0 ref %u %lux%lu fmt %lu load %lu store %lu clear %.2f %.2f %.2f %.2f surface %s heap %d\n", U32(0x4c), (unsigned long)c0.width, (unsigned long)c0.height, (unsigned long)c0.pixelFormat, (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha, co && co->surface ? "yes" : "no", c0.heap != nil);
+               }
+               id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+          +    if (e) {
+          +        id<MTLTexture> tex = d.colorAttachments[0].texture;
+          +        e.label = [NSString stringWithFormat:@"render task %u c0-ref %u %lux%lu fmt %lu", task,
+          +                   r.size >= 0x50 ? U32(0x4c) : 0, (unsigned long)tex.width,
+          +                   (unsigned long)tex.height, (unsigned long)tex.pixelFormat];
+          +    }
+               if (!e) {
+                   NSMutableString *m = [NSMutableString stringWithString:@"no render encoder:"];
+                   for (int i = 0; i < 8; i++) {
+          @@ -1451,7 +1463,11 @@
+                   break;
+               case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
+                   id state = [self get:U32(0) task:task];
+          -        if (state) [e setRenderPipelineState:state];
+          +        if (state) {
+          +            [e setRenderPipelineState:state];
+          +            NSString *shader_name = objc_getAssociatedObject(state, "hvname");
+          +            [e insertDebugSignpost:[NSString stringWithFormat:@"render pipeline ref %u %@", U32(0), shader_name ?: @"?"]];
+          +        }
+                   pipeline_set = state != nil;
+                   if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
+                   break;
+          @@ -1838,7 +1854,11 @@
+               }
+               case 208: {
+                   id state = [self get:U32(0) task:task];
+          -        if (state) [e setComputePipelineState:state];
+          +        if (state) {
+          +            [e setComputePipelineState:state];
+          +            NSString *shader_name = objc_getAssociatedObject(state, "hvname");
+          +            [e insertDebugSignpost:[NSString stringWithFormat:@"compute pipeline ref %u %@", U32(0), shader_name ?: @"?"]];
+          +        }
+                   pipeline_set = state != nil;
+                   if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
+                   break;
+          @@ -2080,7 +2100,26 @@
+               [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                   if (done.error) {
+                       self->failed++;
+          -            fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+          +            static _Atomic unsigned stErrors;
+          +            unsigned stN = atomic_fetch_add(&stErrors, 1) + 1;
+          +            if (stN <= 6 || stN % 1000 == 0) {
+          +                fprintf(stderr, "SurfaceTrace error #%u: %s buffer=%s domain=%s code=%ld\n",
+          +                        stN, done.error.localizedDescription.UTF8String, done.label.UTF8String ?: "(unlabelled)",
+          +                        done.error.domain.UTF8String, (long)done.error.code);
+          +            }
+          +            if (stN <= 6) {
+          +                NSArray<id<MTLCommandBufferEncoderInfo>> *infos = done.error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+          +                if (![infos isKindOfClass:[NSArray class]]) infos = nil;
+          +                fprintf(stderr, "SurfaceTrace encoders=%lu\n", (unsigned long)infos.count);
+          +                unsigned stIndex = 0;
+          +                for (id<MTLCommandBufferEncoderInfo> info in infos) {
+          +                    unsigned idx = stIndex++;
+          +                    if (idx >= 48 && info.errorState != MTLCommandEncoderErrorStateFaulted) continue;
+          +                    fprintf(stderr, "SurfaceTrace encoder[%u]=%.180s status=%lu signposts=%.600s\n",
+          +                            idx, info.label.UTF8String ?: "(unlabelled)", (unsigned long)info.errorState,
+          +                            [info.debugSignposts componentsJoinedByString:@" | "].UTF8String ?: "(none)");
+          +                }
+          +            }
+                   }
+                   if (complete) hv_pvg_lite_complete(l, ch, stamp);
+                   atomic_fetch_sub(&self->inflight, 1);
+          @@ -2112,7 +2151,13 @@
+               tracing = hv_pvg_trace_on() != 0;
+               if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
+               double t_begin = now_seconds();
+          -    id<MTLCommandBuffer> cb = [queue commandBuffer];
+          +    MTLCommandBufferDescriptor *diagnostic_desc = [MTLCommandBufferDescriptor new];
+          +    diagnostic_desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+          +    id<MTLCommandBuffer> cb = [queue commandBufferWithDescriptor:diagnostic_desc];
+          +    cb.label = [NSString stringWithFormat:@"Henge exec %llu task %u channel %u stamp %u resources %u segments %u",
+          +                (unsigned long long)(execs + 1), task, ch, stamp, nres, nbuf];
+          +    static _Atomic unsigned fingerprint_told;
+          +    if (!atomic_exchange(&fingerprint_told, 1)) fprintf(stderr, "hengevm: pvg-metal: SurfaceTrace v1 enabled\n");
+               id<MTLBlitCommandEncoder> blit = nil;
+               BOOL sync_after = NO;
+               for (uint32_t i = 0; i < nres; i++) {
+          @@ -2135,6 +2180,7 @@
+                   }
+                   if (res[i * 2 + 1] & 4) sync_after = YES;
+               }
+          +    blit.label = [NSString stringWithFormat:@"upload guest resources task %u", task];
+               [blit endEncoding];
+               /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
+                  upload that over what the GPU drew: mostly zeros, which show as black boxes. */
+          @@ -2143,6 +2189,11 @@
+                       for (HvObject *o = [self object:res[i * 2] task:task]; o; o = o->parent) o->guest_stale = YES;
+                   }
+               id e = nil; /* the open encoder */
+          +    /* Keep metadata only. No raw command contents, texture bytes or input events. */
+          +    struct STRecord { uint32_t seg, kind, tag, bytes, pipeline, target; };
+          +    struct STRecord stHistory[48];
+          +    unsigned stUsed = 0;
+          +    uint32_t stPipeline = 0, stTarget = 0;
+               uint32_t etype = 0;
+               for (uint32_t b = 0; b < nbuf; b++) {
+                   uint64_t off, blen;
+          @@ -2164,6 +2215,7 @@
+                   uint32_t type = info & 0xff, cont = (info >> 8) & 0xff, more = (info >> 16) & 0xff;
+                   if (p + seglen < end) end = p + seglen;
+                   if (!cont && e) { [e endEncoding]; e = nil; }
+          +        if (!e) stPipeline = stTarget = 0;
+                   if (type > 2) {
+                       const uint8_t *q = p;
+                       while (q + 8 <= end) {
+          @@ -2176,8 +2228,15 @@
+                       }
+                       continue;
+                   }
+          -        if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
+          -        if (!e && type == 2) e = [cb blitCommandEncoder];
+          +        if (!e && type == 1) {
+          +            e = [cb computeCommandEncoder];
+          +            [(id<MTLCommandEncoder>)e setLabel:[NSString stringWithFormat:@"compute task %u segment %u", task, b]];
+          +            pipeline_set = NO;
+          +        }
+          +        if (!e && type == 2) {
+          +            e = [cb blitCommandEncoder];
+          +            [(id<MTLCommandEncoder>)e setLabel:[NSString stringWithFormat:@"blit task %u segment %u", task, b]];
+          +        }
+                   etype = type;
+                   @try {
+                       while (p + 8 <= end) {
+          @@ -2185,6 +2244,13 @@
+                           memcpy(&tag, p, 4), memcpy(&size, p + 4, 4);
+                           if (size < 8 || p + size > end) break;
+                           Rec r = {p + 8, size - 8};
+          +                if (etype == 0 && tag == 26) {
+          +                    stTarget = r.size >= 0x88 ? U32(0x4c) : 0;
+          +                    stPipeline = 0;
+          +                }
+          +                if ((etype == 0 && tag == 116) || (etype == 1 && tag == 208))
+          +                    stPipeline = r.size >= 4 ? U32(0) : 0;
+          +                stHistory[stUsed++ % 48] = (struct STRecord){b, etype, tag, size, stPipeline, stTarget};
+                           if (etype == 0 && tag >= 30 && tag <= 36) { /* these describe the pass that follows */
+                               if (tag == 30 && size >= 12) pre_raster_samples = U32(0);
+                               else if (tag == 34 && size >= 12) pre_imageblock = U32(0);
+          @@ -2218,11 +2284,42 @@
+                       [self page:o toGuest:YES task:task blit:&back commandBuffer:cb];
+                       o->guest_stale = NO;
+                   }
+          +        back.label = [NSString stringWithFormat:@"readback guest resources task %u", task];
+                   [back endEncoding];
+               }
+               double t1 = now_seconds();
+               [self commit:cb channel:ch stamp:stamp complete:YES];
+               double t2 = now_seconds();
+          +    /* This build waits in commit. Read the local replay state only on its own thread. */
+          +    static _Atomic unsigned stDumps;
+          +    if (cb.error && atomic_fetch_add(&stDumps, 1) < 4) {
+          +        fprintf(stderr, "SurfaceTrace exec=%llu task=%u records=%u resources=%u\n",
+          +                (unsigned long long)(execs + 1), task, stUsed, nres);
+          +        NSDictionary *stObjects = tasks[@(task)];
+          +        uint32_t stPrevious = 0;
+          +        for (unsigned j = stUsed > 48 ? stUsed - 48 : 0; j < stUsed; j++) {
+          +            struct STRecord z = stHistory[j % 48];
+          +            fprintf(stderr, "SurfaceTrace #%u segment=%u type=%u tag=%u bytes=%u pipeline=%u target=%u\n",
+          +                    j, z.seg, z.kind, z.tag, z.bytes, z.pipeline, z.target);
+          +            if (z.pipeline && z.pipeline != stPrevious) {
+          +                HvObject *obj = stObjects[@(z.pipeline)];
+          +                NSString *shader = obj && obj->object ? objc_getAssociatedObject(obj->object, "hvname") : nil;
+          +                fprintf(stderr, "SurfaceTrace pipeline=%u name=%.240s\n", z.pipeline, shader.UTF8String ?: "?");
+          +            }
+          +            stPrevious = z.pipeline;
+          +        }
+          +        for (uint32_t j = 0; j < nres && j < 80; j++) {
+          +            uint32_t ref = res[j * 2];
+          +            HvObject *obj = stObjects[@(ref)];
+          +            if (!obj) continue;
+          +            id<MTLTexture> tex = [obj->object conformsToProtocol:@protocol(MTLTexture)] ? obj->object : nil;
+          +            fprintf(stderr, "SurfaceTrace resource=%u kind=%u flags=%x bytes=%llu mapping=%llu tex=%lux%lu fmt=%lu\n",
+          +                    ref, obj->entry[0] & 0xff, res[j * 2 + 1], (unsigned long long)obj->length,
+          +                    (unsigned long long)obj->on_mapping, (unsigned long)tex.width, (unsigned long)tex.height,
+          +                    (unsigned long)tex.pixelFormat);
+          +        }
+          +        fflush(stderr);
+          +    }
+               encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
+               if (++execs % 2000 == 0) {
+                   static double t0;
+          TRACE_PATCH
+          git apply --check "$RUNNER_TEMP/trace.patch"
+          git apply "$RUNNER_TEMP/trace.patch"
+          git diff --check
+          grep -F 'SurfaceTrace v1 enabled' devices/pvg_metal.m
+          grep -F 'synchronous GPU diagnostic enabled' devices/pvg_metal.m
+          grep -F 'PVG64' devices/pvg_metal.m
+
+      - name: Guard SceneKit subdivision dispatches on the legacy GPU driver
+        working-directory: Henge
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > devices/henge_osd_guard.h <<'OSD_HEADER'
+          #ifndef HENGE_OSD_GUARD_H
+          #define HENGE_OSD_GUARD_H
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <string.h>
+          
+          /* Experimental Ventura workaround. Only a single compute segment using the
+             SceneKit subdivision chain qualifies. No process numbers or guest IDs pinned. */
+          typedef struct {
+              uint32_t refs[64];
+              unsigned count, mask;
+          } HengeOSDMatch;
+          
+          static inline unsigned henge_osd_kind(const char *label) {
+              if (!label) return 0;
+              if (!strcmp(label, "compute scn_osd_synchronize_indexed_coarse_positions_no_argument_buffer")) return 1;
+              if (!strcmp(label, "compute eval_stencils")) return 2;
+              if (!strcmp(label, "compute compute_opensubdiv")) return 4;
+              if (!strcmp(label, "compute air.vertexFetchFunction")) return 8;
+              return 0;
+          }
+          static inline int henge_osd_has(const HengeOSDMatch *m, uint32_t ref) {
+              for (unsigned i = 0; i < m->count; ++i) if (m->refs[i] == ref) return 1;
+              return 0;
+          }
+          static inline int henge_osd_skip(const HengeOSDMatch *m, uint32_t tag, uint32_t ref) {
+              return (tag == 200 || tag == 202) && (m->mask & 7u) == 7u && henge_osd_has(m, ref);
+          }
+          typedef unsigned (*HengeOSDLookup)(void *, uint32_t, uint32_t);
+          static inline HengeOSDMatch henge_osd_scan(const uint8_t *p, size_t left,
+                  HengeOSDLookup lookup, void *ctx, uint32_t task) {
+              HengeOSDMatch m = {0};
+              uint32_t ref = 0;
+              unsigned kind = 0;
+              while (left) {
+                  uint32_t tag, len;
+                  /* A segment may end with alignment padding outside its last record. */
+                  if (left < 8 || !*p) {
+                      size_t k = 0;
+                      while (k < left && p[k] == 0) k++;
+                      if (k == left) break;
+                      if (left < 8) return (HengeOSDMatch){0};
+                  }
+                  memcpy(&tag, p, 4);
+                  memcpy(&len, p + 4, 4);
+                  if (len < 8 || len > left) return (HengeOSDMatch){0};
+                  if (tag == 208) {
+                      if (len < 12) return (HengeOSDMatch){0};
+                      memcpy(&ref, p + 8, 4);
+                      kind = ref ? lookup(ctx, task, ref) : 0;
+                  } else if (tag == 200 || tag == 202) {
+                      if (len < 56) return (HengeOSDMatch){0};
+                      if (kind && !henge_osd_has(&m, ref)) {
+                          if (m.count >= 64) return (HengeOSDMatch){0};
+                          m.refs[m.count++] = ref;
+                          m.mask |= kind;
+                      }
+                  }
+                  p += len;
+                  left -= len;
+              }
+              return m;
+          }
+          #endif
+          OSD_HEADER
+          cat > "$RUNNER_TEMP/guard.patch" <<'OSD_PATCH'
+          --- a/devices/pvg_metal.m
+          +++ b/devices/pvg_metal.m
+          @@ -18,6 +18,7 @@
+           #include <sys/utsname.h>
+           #include <stdlib.h>
+           #include "pvg_surface.h"
+          +#include "henge_osd_guard.h"
+           
+           /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
+           static int cursor_scale(void) {
+          @@ -1826,6 +1827,14 @@
+               }
+           }
+           
+          +/* Same name as SurfaceTrace. Look up the current task's pipeline, never a fixed ref. */
+          +static unsigned henge_osd_lookup(void *ctx, uint32_t taskID, uint32_t ref) {
+          +    HvReplay *replay = (__bridge HvReplay *)ctx;
+          +    id state = [replay get:ref task:taskID];
+          +    NSString *label = state ? objc_getAssociatedObject(state, "hvname") : nil;
+          +    return henge_osd_kind(label.UTF8String);
+          +}
+          +
+           /* Compute calls. Tags start at 200. */
+           - (void)compute:(id<MTLComputeCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+               if (!pipeline_set && (tag == 200 || tag == 202)) return;
+          @@ -2157,7 +2166,7 @@
+               cb.label = [NSString stringWithFormat:@"Henge exec %llu task %u channel %u stamp %u resources %u segments %u",
+                           (unsigned long long)(execs + 1), task, ch, stamp, nres, nbuf];
+               static _Atomic unsigned fingerprint_told;
+          -    if (!atomic_exchange(&fingerprint_told, 1)) fprintf(stderr, "hengevm: pvg-metal: SurfaceTrace v1 enabled\n");
+          +    if (!atomic_exchange(&fingerprint_told, 1)) fprintf(stderr, "hengevm: pvg-metal: SurfaceTrace v1 enabled + OSDGuard v1\n");
+               id<MTLBlitCommandEncoder> blit = nil;
+               BOOL sync_after = NO;
+               for (uint32_t i = 0; i < nres; i++) {
+          @@ -2239,6 +2248,11 @@
+                   }
+                   etype = type;
+                   @try {
+          +            HengeOSDMatch osdMatch = {0};
+          +            if (etype == 1 && nbuf == 1 && hv_pvg_lite_old_driver(lite) && p < end) {
+          +                osdMatch = henge_osd_scan(p, (size_t)(end - p), henge_osd_lookup, (__bridge void *)self, task);
+          +            }
+          +            unsigned osdSkipped = 0;
+                       while (p + 8 <= end) {
+                           uint32_t tag, size;
+                           memcpy(&tag, p, 4), memcpy(&size, p + 4, 4);
+          @@ -2263,10 +2277,21 @@
+                               pipeline_set = NO, tess_factors = NO;
+                           } else if (e) {
+                               if (etype == 0) [self render:e tag:tag rec:r task:task];
+          -                    else if (etype == 1) [self compute:e tag:tag rec:r task:task];
+          +                    else if (etype == 1) {
+          +                        /* Still process bindings, fences, barriers, readback and completion stamps. */
+          +                        if (henge_osd_skip(&osdMatch, tag, stPipeline)) osdSkipped++;
+          +                        else [self compute:e tag:tag rec:r task:task];
+          +                    }
+                               else [self blit:e tag:tag rec:r task:task];
+                           }
+                           p += size;
+          +            }
+          +            if (osdSkipped) {
+          +                static _Atomic unsigned osdHits;
+          +                unsigned hit = atomic_fetch_add(&osdHits, 1) + 1;
+          +                if (hit <= 12 || hit % 500 == 0)
+          +                    fprintf(stderr, "OSDGuard match #%u exec=%llu task=%u mask=%u refs=%u skipped=%u\n",
+          +                            hit, (unsigned long long)(execs + 1), task, osdMatch.mask, osdMatch.count, osdSkipped);
+                       }
+                   } @catch (NSException *x) {
+                       [self complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+          OSD_PATCH
+          git apply --check "$RUNNER_TEMP/guard.patch"
+          git apply "$RUNNER_TEMP/guard.patch"
+          git diff --check
+          cat > "$RUNNER_TEMP/guard_test.c" <<'OSD_TEST'
+          #include "henge_osd_guard.h"
+          #include <stdio.h>
+          #include <assert.h>
+          
+          static unsigned fake(void *ctx, uint32_t task, uint32_t ref) {
+              (void)ctx;
+              assert(task == 11);
+              switch (ref) {
+                  case 147: return henge_osd_kind("compute air.vertexFetchFunction");
+                  case 40: return henge_osd_kind("compute scn_osd_synchronize_indexed_coarse_positions_no_argument_buffer");
+                  case 18: case 14: return henge_osd_kind("compute eval_stencils");
+                  case 182: case 201: return henge_osd_kind("compute compute_opensubdiv");
+                  default: return henge_osd_kind("compute unrelated");
+              }
+          }
+          static size_t emit(uint8_t *b, uint32_t ref, uint32_t tag) {
+              uint32_t rec[17] = {208, 12, ref, tag, 56};
+              memcpy(b, rec, sizeof rec);
+              return sizeof rec;
+          }
+          int main(void) {
+              uint8_t bytes[512] = {0};
+              for (unsigned i=0; i<2; ++i) {
+                  uint32_t st = i ? 14 : 18, sub = i ? 201 : 182;
+                  size_t n = emit(bytes,147,202);
+                  n += emit(bytes+n,40,202);
+                  n += emit(bytes+n,st,200);
+                  HengeOSDMatch m = henge_osd_scan(bytes,n,fake,NULL,11);
+                  assert(!henge_osd_skip(&m,202,147));
+                  assert(!henge_osd_skip(&m,200,st));
+                  n += emit(bytes+n,sub,202);
+                  n += emit(bytes+n,999,202);
+                  m = henge_osd_scan(bytes,n,fake,NULL,11);
+                  assert(m.count==4 && m.mask==15);
+                  HengeOSDMatch padded = henge_osd_scan(bytes,sizeof bytes,fake,NULL,11);
+                  assert(padded.mask==m.mask && padded.count==m.count);
+                  assert(henge_osd_skip(&m,202,147));
+                  assert(henge_osd_skip(&m,202,40));
+                  assert(henge_osd_skip(&m,200,st));
+                  assert(henge_osd_skip(&m,202,sub));
+                  assert(!henge_osd_skip(&m,202,999));
+                  for (uint32_t t=0;t<450;t++) if (t!=200 && t!=202) assert(!henge_osd_skip(&m,t,st));
+                  for (size_t j=1;j<68;j++) {
+                      HengeOSDMatch cut=henge_osd_scan(bytes,n-68-j,fake,NULL,11);
+                      assert(!henge_osd_skip(&cut,202,sub));
+                  }
+                  m = henge_osd_scan(bytes+136,136,fake,NULL,11);
+                  assert(!henge_osd_skip(&m,200,st));
+              }
+              assert(!henge_osd_kind(NULL) && !henge_osd_kind("compute eval_stencils_extra"));
+              puts("OSD guard tests passed");
+              return 0;
+          }
+          OSD_TEST
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Idevices "$RUNNER_TEMP/guard_test.c" -o "$RUNNER_TEMP/guard_test"
+          "$RUNNER_TEMP/guard_test"
+          grep -F 'OSDGuard match' devices/pvg_metal.m
+
+      # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
+      # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
+      # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
+      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      - name: Check out Husk
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: a1c8039673101202e96566110d407ff9408cd3a1
+          path: Husk
+
+      - name: Cache Husk's sources and prebuilt iOS pieces
+        uses: actions/cache@v4
+        with:
+          path: |
+            Husk/third_party/build
+            Husk/build
+          key: husk-ventura-lowmem-a1c8039-${{ runner.arch }}-${{ hashFiles('Husk/scripts/build_ios.sh', 'Husk/scripts/fetch_sources.sh') }}
+
+      - name: Install build tools
+        run: |
+          set -euxo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install xcodegen
+          python3 -m venv "$RUNNER_TEMP/henge-tools"
+          "$RUNNER_TEMP/henge-tools/bin/python" -m pip install meson
+          echo "$RUNNER_TEMP/henge-tools/bin" >> "$GITHUB_PATH"
+          # Runner images ship rustup; add the iOS target if it's missing.
+          rustup target add aarch64-apple-ios || {
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            rustup target add aarch64-apple-ios
+          }
+
+      # Keep the existing Husk cache. Fetch only the three stages we actually build.
+      - name: Fetch only libffi, GLib and libslirp for iOS
+        shell: bash
+        working-directory: Husk
+        run: |
+          set -euo pipefail
+          . scripts/sources.sh
+          mkdir -p third_party/build
+          fetch_required() {
+            local url="$1" dir="$2" marker="$3"
+            local dest="third_party/build/$dir" archive="$RUNNER_TEMP/${url##*/}"
+            if [[ -s "$dest/$marker" ]]; then
+              echo "[cache] $dir"
+              return 0
+            fi
+            echo "[fetch] $dir"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 30 --max-time 240 -o "$archive" "$url"
+            tar -xf "$archive" -C third_party/build
+            if [[ ! -s "$dest/$marker" ]]; then
+              echo "::error::Missing $dest/$marker after extracting $archive"
+              exit 1
+            fi
+          }
+          fetch_required "$FFI_SRC" libffi-3.5.0 configure
+          fetch_required "$GLIB_SRC" glib-2.83.0 meson.build
+          fetch_required "$SLIRP_SRC" libslirp-v4.9.1 meson.build
+
+      # Henge only needs these three sysroot pieces: libffi (a glib dep),
+      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
+      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
+      # stages entirely: that's the Android emulator, minutes instead of an
+      # hour-plus.
+      - name: Build the iOS libraries Henge needs
+        working-directory: Husk
+        run: bash scripts/build_ios.sh libffi glib libslirp
+
+      - name: Build Husk's on-device pairing library
+        working-directory: Husk
+        run: bash scripts/build_rppairing_ios.sh
+
+      - name: Copy prebuilt deps into Henge
+        working-directory: Henge
+        run: zsh ios/scripts/fetch_deps.sh
+
+      - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
+        working-directory: Henge
+        run: zsh tools/build_ios_restore.sh
+
+      - name: Build the engine
+        working-directory: Henge
+        run: make ios-lib
+
+      - name: Package Henge.ipa
+        working-directory: Henge
+        run: zsh ios/scripts/package_ipa.sh
+
+      - name: Upload Henge.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-Ventura-OSD-Guard-ipa-${{ github.run_id }}
+          path: /Users/runner/Desktop/Henge.ipa
+          if-no-files-found: error
+
